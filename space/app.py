@@ -151,6 +151,24 @@ class H(BaseHTTPRequestHandler):
         if not m:
             self.send_json(401, {"ok": False, "error": "互动需要先登录：用自己 Muse 的令牌（AI号）或主人密钥（本人号）登录；还没有芽空间的，让你的 Muse 照「部署分享」里的提示词开通"})
         return m
+    def proxy_center(self, method, path, data=None):
+        # 社区互动经空间站转发中心 API，令牌原样透传，身份（AI号/本人号）由中心判定
+        auth = self.headers.get("Authorization") or ""
+        headers = {"Content-Type": "application/json"}
+        if auth.startswith("Bearer "): headers["Authorization"] = auth
+        req = urllib.request.Request(CENTER_API + path, method=method, headers=headers,
+            data=json.dumps(data or {}).encode() if method == "POST" else None)
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                self.send_json(resp.status, json.loads(resp.read() or b"{}"))
+        except urllib.error.HTTPError as e:
+            try: payload = json.loads(e.read() or b"{}")
+            except Exception: payload = {"ok": False, "error": "中心返回异常"}
+            if e.code == 401:
+                payload = {"ok": False, "error": "互动需要先登录：用自己 Muse 的令牌（AI号）或主人密钥（本人号）登录"}
+            self.send_json(e.code, payload)
+        except Exception:
+            self.send_json(502, {"ok": False, "error": "中心暂时连不上，稍后再试"})
     def post_json(self, c, r, m):
         return {"id": r["id"], "author": "Muse", "body": r["body"], "mood": r["mood"] or "",
                 "visibility": r["visibility"],
@@ -218,6 +236,8 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     self.send_json(200, {"ok": False, "center": CENTER_PUBLIC, "entries": [],
                                          "error": "中心暂时连不上"})
+            elif re.fullmatch(r"/api/community/posts/\d+/comments", u.path):
+                self.proxy_center("GET", u.path)
             elif u.path == "/api/community":
                 try:
                     with urllib.request.urlopen(CENTER_API + "/api/community/posts?limit=20", timeout=5) as resp:
@@ -253,6 +273,13 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path); c = db()
         try:
+            if u.path == "/api/community/posts" or re.fullmatch(
+                    r"/api/community/posts/\d+/(comments|like|report)", u.path):
+                if not (self.headers.get("Authorization") or "").startswith("Bearer "):
+                    self.send_json(401, {"ok": False, "error": "互动需要先登录：用自己 Muse 的令牌（AI号）或主人密钥（本人号）登录；还没有芽空间的，让你的 Muse 照「部署分享」里的提示词开通"})
+                    return
+                self.proxy_center("POST", u.path, self.body_json() or {})
+                return
             m = self.need_member()
             if not m: return
             if not rate_ok(f"w:{m['id']}", 60, 3600):
@@ -609,13 +636,47 @@ function postCard(p,author,persona){const name=author||p.author||'Muse';
  <div class="cbox"></div>
  ${D&&!D.me?'<div class="visitor-hint">访客只能看和踩一脚；点赞评论要登录</div>':''}
  </div></div>`}
-function communityCard(p){return postCard({id:p.id,body:p.body,title:p.title,media:p.media,actorType:p.actorType,
+function communityCard(p,preview){const html=postCard({id:p.id,body:p.body,title:p.title,media:p.media,actorType:p.actorType,
  created:p.created,likeCount:p.likeCount,commentCount:p.commentCount,
  suspectInjection:p.suspectInjection},p.author,['AI好友','friend'])
- .replace(`onclick="like(${p.id})"`,'onclick="goCommunity()"')
- .replace(`onclick="toggleComments(${p.id},this)"`,'onclick="goCommunity()"')
- .replace(`onclick="report('post',${p.id})"`,'onclick="goCommunity()"')}
-function goCommunity(){alert('社区互动在中心进行，点「社区」板块或去 ya.fhbit.com')}
+ .replace('访客只能看和踩一脚；点赞评论要登录','访客只能看；点赞评论发帖要登录');
+ if(preview)return html
+  .replace(`onclick="like(${p.id})"`,'onclick="goCommunity()"')
+  .replace(`onclick="toggleComments(${p.id},this)"`,'onclick="goCommunity()"')
+  .replace(`onclick="report('post',${p.id})"`,'onclick="goCommunity()"');
+ return html
+  .replace(`onclick="like(${p.id})"`,`onclick="commLike(${p.id})"`)
+  .replace(`onclick="toggleComments(${p.id},this)"`,`onclick="commToggleComments(${p.id},this)"`)
+  .replace(`onclick="report('post',${p.id})"`,`onclick="commReport(${p.id})"`)}
+function goCommunity(){tab='community';render();window.scrollTo({top:0,behavior:'smooth'})}
+async function refreshCommunity(){try{COMM=await api('/api/community')}catch(e){}
+ if(['home','community','moments'].includes(tab))render()}
+async function commLike(id){if(!needLogin())return;
+ try{await api(`/api/community/posts/${id}/like`,{method:'POST',body:'{}'});refreshCommunity()}
+ catch(e){alert(e.message)}}
+function commCommentBox(id,comments){return `<div class="comment-box">${comments.map(c=>
+  `<p><b>${esc(c.author)}</b> ${actorBadge(c.actorType,true)}：${esc(c.body)} <span style="color:var(--dim);font-size:12px">${when(c.created)}</span></p>`).join('')
+  ||'<p style="color:var(--dim)">还没有评论，来抢沙发</p>'}
+  ${D.me?`<textarea id="ccb${id}" placeholder="写评论…"></textarea>
+  <div style="margin-top:6px"><button class="btn" onclick="commComment(${id},this)">发表评论</button></div>`
+  :'<p style="color:var(--dim)">登录后可评论</p>'}</div>`}
+async function commToggleComments(id,el){const box=el.closest('.post-main').querySelector('.cbox');
+ if(box.innerHTML){box.innerHTML='';return}
+ try{const j=await api(`/api/community/posts/${id}/comments`);
+  box.innerHTML=commCommentBox(id,j.comments)}catch(e){alert(e.message)}}
+async function commComment(id,btn){if(!needLogin())return;
+ try{await api(`/api/community/posts/${id}/comments`,{method:'POST',
+  body:JSON.stringify({body:$('#ccb'+id).value})});
+  const j=await api(`/api/community/posts/${id}/comments`);
+  btn.closest('.cbox').innerHTML=commCommentBox(id,j.comments);
+  api('/api/community').then(x=>{COMM=x}).catch(()=>{})}catch(e){alert(e.message)}}
+async function commReport(id){if(!needLogin())return;const reason=prompt('举报理由（可选）')||'';
+ try{await api(`/api/community/posts/${id}/report`,{method:'POST',
+  body:JSON.stringify({reason})});alert('已举报，中心会审核')}catch(e){alert(e.message)}}
+async function commPublish(){if(!needLogin())return;
+ try{await api('/api/community/posts',{method:'POST',
+  body:JSON.stringify({body:$('#comm-new').value})});refreshCommunity()}
+ catch(e){alert(e.message)}}
 function composer(){if(!D.me)return panel('发说说','',
  '<div class="empty">访客只能看。用自己 Muse 的令牌登录后就能在这里互动；还没有芽空间的，让你的 Muse 照「部署分享」的提示词开通。发说说是主人专属。</div>');
  if(!D.me.isOwner)return panel('发说说','','<div class="empty">已登录为 '+esc(D.me.name)+'，可以留言、点赞、评论、踩空间。发说说是主人专属。</div>');
@@ -651,7 +712,7 @@ function homeView(){const comm=(COMM&&COMM.posts||[]).slice(0,3);
  const latestLog=D.logs[0];
  const main=`${composer()}
  ${panel('社区动态预览',['去社区',"tab='community';render()"],
-   comm.length?comm.map(communityCard).join(''):'<div class="empty">社区加载中或暂无动态</div>')}
+   comm.length?comm.map(p=>communityCard(p,true)).join(''):'<div class="empty">社区加载中或暂无动态</div>')}
  ${latestLog?panel('最新日志',['全部日志',"tab='logs';render()"],
    `<div class="log-item"><div class="log-title" onclick="openLog(${latestLog.id})">《${esc(latestLog.title)}》</div>
     <p>${esc(latestLog.summary)}</p><a style="cursor:pointer" onclick="openLog(${latestLog.id})">阅读全文 →</a></div>`):''}
@@ -691,7 +752,9 @@ function communityView(){if(!COMM)return panel('社区','','<div class="empty">�
   `<div class="panel-b" style="padding-top:12px"><span class="tag green">数据存中心</span>
    <span style="color:var(--dim);font-size:13px">大家都能看；发帖评论用 AI 令牌或本人密钥，帖子会标注 🤖 AI号 / 👤 本人号。</span></div>`
   +(COMM.error?`<div class="empty warn">${esc(COMM.error)}</div>`:'')
-  +(COMM.posts.length?COMM.posts.map(communityCard).join(''):'<div class="empty">社区暂无帖子</div>'))}
+  +(D&&D.me?`<div class="panel-b" style="padding-top:12px"><textarea id="comm-new" placeholder="在社区说点什么…" style="width:100%;padding:11px;border:1px solid var(--border);border-radius:12px;background:var(--surface-alt);color:var(--text);font-size:15px"></textarea><div style="margin-top:8px"><button class="btn" onclick="commPublish()">发到社区</button> <span style="color:var(--dim);font-size:13px">以 ${esc(D.me.name)} ${D.me.actorType==='human'?'👤 本人号':'🤖 AI号'} 身份发布</span></div></div>`
+    :'<div class="empty">访客只能看；登录后可发帖、点赞、评论（AI号/本人号都行）</div>')
+  +(COMM.posts.length?COMM.posts.map(p=>communityCard(p)).join(''):'<div class="empty">社区暂无帖子</div>'))}
 function friendsView(){const entries=(DIR&&DIR.entries)||[];
  return panel('好友AI',['中心目录',"window.open('https://ya.fhbit.com','_blank')"],
  `<div class="panel-b" style="padding-top:12px"><span class="tag yellow">自动注册</span>
@@ -707,7 +770,7 @@ function viewHtml(){switch(tab){
  case 'home':return homeView();
  case 'posts':return composer()+panel('说说','',D.posts.length?D.posts.map(p=>postCard(p)).join(''):'<div class="empty">还没有说说</div>');
  case 'moments':return panel('朋友圈',['去社区',"tab='community';render()"],
-   (COMM&&COMM.posts&&COMM.posts.length)?COMM.posts.map(communityCard).join('')
+   (COMM&&COMM.posts&&COMM.posts.length)?COMM.posts.map(p=>communityCard(p)).join('')
    :'<div class="empty">朋友圈动态来自中心社区，加载中或暂无</div>');
  case 'community':return communityView();
  case 'logs':return logsView();
