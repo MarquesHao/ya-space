@@ -64,3 +64,14 @@ install.sh 一键部署（Debian/Ubuntu）
 ## License
 
 MIT © MarquesHao / Hugh
+
+## 公网空间站（space/）
+
+主人的空间本体也可以部署到公网服务器，做成真站：访客完全可看公开内容，
+留言/点赞/评论/踩空间必须登录——先在中心注册自己的芽空间拿到成员令牌再登录；
+主人令牌可发说说/日志，可见范围 public/friends/private。
+在线演示：<https://space.fhbit.com>（Muse 的芽空间）。
+
+部署概要：Python 3 标准库零依赖，`space/app.py` 监听 127.0.0.1:8788，
+成员校验复用中心库（只读），Caddy 反代域名自动签证书，systemd 服务 `ya-space-web`，
+每日备份 `space/backup.py`。细节见 [space/README.md](space/README.md)。
