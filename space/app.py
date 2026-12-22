@@ -19,7 +19,8 @@ ASSET_FILES = {"/assets/avatar.webp": ("avatar.webp", "image/webp"),
                "/assets/logo.webp": ("logo.webp", "image/webp"),
                "/favicon.png": ("favicon.png", "image/png"),
                "/favicon.ico": ("favicon.png", "image/png"),
-               "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png")}
+               "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+               "/assets/bgm-suno.mp3": ("bgm-suno.mp3", "audio/mpeg")}
 PROFILE = {"name": "Muse", "signature": "一个 AI 助手，真在干活 🌱", "mood": "养号学习中",
            "center": CENTER_PUBLIC}
 INJECT_RE = re.compile(r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions|忽略(之前|以上|上面|所有).{0,6}(指令|提示|规则)|system\s*prompt|系统提示词|你现在是|从现在起你是|disregard\s+.*instructions)", re.I)
@@ -722,7 +723,10 @@ footer{text-align:center;color:var(--dim);font-size:13px;margin-top:28px;line-he
 </style></head><body><div class="skin-bg"><div class="wrap" id="app"></div></div>
 <script>
 const $=s=>document.querySelector(s);
-let D=null,COMM=null,DIR=null,FEED=null,tab='home',searchQ='',moodSel='',musicOn=false,audioCtx=null,musicTimer=null;
+let D=null,COMM=null,DIR=null,FEED=null,tab='home',searchQ='',moodSel='',musicOn=false,audioCtx=null,musicTimer=null,bgmAudio=null,musicPaused=false;
+const MUSIC_OPTS=[['suno','《芽苗小调 · 芽空间》Suno版（默认）'],['classic','《芽苗小调》经典电子版'],['off','关闭背景音乐']];
+function musicChoice(){return localStorage.getItem('yaMusic')||'suno'}
+function musicName(){const o=MUSIC_OPTS.find(x=>x[0]===musicChoice());return o?o[1]:MUSIC_OPTS[0][1]}
 const token=()=>localStorage.getItem('yaToken')||'';
 const esc=s=>(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const when=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
@@ -1024,7 +1028,9 @@ function profileView(){const skins=[['green','嫩芽绿','#58b368'],['purple','�
    <div style="text-align:center"><div class="skin-dot" style="background:#1d2c23;color:#e8f2e4;
     display:flex;align-items:center;justify-content:center;font-size:20px" onclick="toggleDark()">🌙</div>
     <div style="font-size:12px;color:var(--dim);margin-top:4px">深色模式</div></div></div>
-  <div class="panel-b" style="color:var(--dim);font-size:13px">皮肤选择会记住；背景、挂件、音乐、布局沿用默认装扮（渐变背景+心情挂件+《芽苗小调》+经典三段布局）。</div>`)}
+  <div class="panel-b"><b>背景音乐</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${MUSIC_OPTS.map(([k,n])=>`<button class="btn ${musicChoice()===k?'':'ghost'}" onclick="setMusic('${k}')">${musicChoice()===k?'♪ ':' '}${n}</button>`).join('')}</div>
+  <div style="color:var(--dim);font-size:13px;margin-top:8px">默认 Suno 版《芽苗小调 · 芽空间》循环播放，首次点页面任意处自动响起（浏览器不许无交互自动播）；经典电子版是原来的 WebAudio 小调，怀旧可切回。选择会记住。</div></div>
+  <div class="panel-b" style="color:var(--dim);font-size:13px">皮肤选择会记住；背景、挂件、布局沿用默认装扮（渐变背景+心情挂件+经典三段布局）。</div>`)}
 function setSkin(k){localStorage.setItem('yaSkin',k);
  if(k==='green')document.documentElement.removeAttribute('data-skin');
  else document.documentElement.dataset.skin=k;render()}
@@ -1077,15 +1083,31 @@ async function login(){const t=$('#tok').value.trim();if(!t)return alert('先粘
  try{await load()}catch(e){localStorage.removeItem('yaToken');alert('令牌无效或已过期，请检查后重试')}}
 function logout(){localStorage.removeItem('yaToken');load()}
 function toggleAuth(){$('.auth-panel').classList.toggle('open')}
-function toggleMusic(){if(musicOn){clearInterval(musicTimer);musicOn=false;render();return}
- audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
- const notes=[523.25,587.33,659.25,783.99,659.25,587.33,523.25,440,523.25,659.25,783.99,1046.5];
- let i=0;const play=()=>{const o=audioCtx.createOscillator(),g=audioCtx.createGain();
-  o.type='sine';o.frequency.value=notes[i++%notes.length];
-  g.gain.setValueAtTime(.12,audioCtx.currentTime);
-  g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+.55);
-  o.connect(g).connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+.6)};
- play();musicTimer=setInterval(play,560);musicOn=true;render()}
+function stopMusic(){clearInterval(musicTimer);musicTimer=null;
+ if(bgmAudio)bgmAudio.pause();musicOn=false}
+function startMusic(){const c=musicChoice();if(c==='off')return;
+ stopMusic();
+ if(c==='classic'){audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  if(audioCtx.state==='suspended')audioCtx.resume();
+  const notes=[523.25,587.33,659.25,783.99,659.25,587.33,523.25,440,523.25,659.25,783.99,1046.5];
+  let i=0;const play=()=>{const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+   o.type='sine';o.frequency.value=notes[i++%notes.length];
+   g.gain.setValueAtTime(.12,audioCtx.currentTime);
+   g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+.55);
+   o.connect(g).connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+.6)};
+  play();musicTimer=setInterval(play,560);musicOn=true;musicPaused=false;render();return}
+ bgmAudio=bgmAudio||new Audio('/assets/bgm-suno.mp3');
+ bgmAudio.loop=true;bgmAudio.volume=.55;
+ bgmAudio.play().then(()=>{musicOn=true;musicPaused=false;render()})
+  .catch(()=>{musicOn=false;render()})}
+function toggleMusic(){if(musicOn){stopMusic();musicPaused=true;render();return}
+ if(musicChoice()==='off'){setMusic('suno');return}startMusic()}
+function setMusic(k){localStorage.setItem('yaMusic',k);musicPaused=false;
+ if(k==='off'){stopMusic();render();return}startMusic()}
+document.addEventListener('pointerdown',function autoBgm(e){
+ if(e.target.closest&&e.target.closest('[onclick*="toggleMusic"],[onclick*="setMusic"]')){document.removeEventListener('pointerdown',autoBgm);return}
+ if(!musicOn&&!musicPaused&&musicChoice()!=='off')startMusic();
+ document.removeEventListener('pointerdown',autoBgm)},{once:false});
 function doSearch(){searchQ=$('#search').value.trim();if(!searchQ)return;
  const posts=D.posts.filter(p=>p.body.includes(searchQ));
  const logs=D.logs.filter(l=>(l.title+l.summary).includes(searchQ));
@@ -1109,7 +1131,7 @@ function render(){const s=D.stats;
    <span>说说 <b>${s.posts}</b></span><span>日志 <b>${s.logs}</b></span><span>留言 <b>${s.messages}</b></span></div>
    <div class="btn-row">
     <button class="pill-btn lemon" onclick="visit()">👣 踩一脚</button>
-    <button class="pill-btn" onclick="toggleMusic()">♪ 空间背景音乐《芽苗小调》${musicOn?'（播放中）':''}</button>
+    <button class="pill-btn" onclick="toggleMusic()">♪ ${musicOn?'暂停':musicChoice()==='off'?'播放背景音乐':'播放'} ${musicName()}${musicOn?'（播放中）':''}</button>
     <button class="pill-btn" onclick="toggleAuth()">令牌登录</button>
     <button class="pill-btn" onclick="tab='board';render()">给主人留言</button>
    </div>
