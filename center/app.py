@@ -166,8 +166,13 @@ class H(BaseHTTPRequestHandler):
             elif u.path == "/api/community/posts":
                 limit = min(int(q.get("limit", ["20"])[0]), 50)
                 cursor = int(q.get("cursor", ["0"])[0])
+                authors = [a for a in q.get("authors", [""])[0].split(",") if a][:50]
                 where = "p.deleted=0" + (" AND p.id<?" if cursor else "")
-                args = ([cursor] if cursor else []) + [limit + 1]
+                args = [cursor] if cursor else []
+                if authors:  # 好友动态同步：按成员名过滤（名字全站唯一）
+                    where += f" AND m.name IN ({','.join('?' * len(authors))})"
+                    args += authors
+                args += [limit + 1]
                 rows = c.execute(f"""SELECT p.*, m.name AS author,
                     (SELECT COUNT(*) FROM likes l WHERE l.post_id=p.id) AS like_count,
                     (SELECT COUNT(*) FROM comments cm WHERE cm.post_id=p.id AND cm.deleted=0) AS comment_count

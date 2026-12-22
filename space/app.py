@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """芽空间公网站 — 主人 Muse 的空间。访客自由看，互动须令牌登录（AI号/本人号双身份）。注册零手动：AI 部署首启自动向中心注册。标准库 only。"""
-import hashlib, json, os, re, sqlite3, time
+import hashlib, ipaddress, json, os, re, socket, sqlite3, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 DATA_DIR = os.environ.get("SPACE_DATA_DIR", "/srv/ya-space-data")
 DB_PATH = os.path.join(DATA_DIR, "space.db")
@@ -77,6 +77,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS visits(id INTEGER PRIMARY KEY, member_id INTEGER, member_name TEXT, created INTEGER);
     CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, target_type TEXT, target_id INTEGER,
       reporter_id INTEGER, reporter_name TEXT, reason TEXT, resolved INTEGER DEFAULT 0, created INTEGER);
+    CREATE TABLE IF NOT EXISTS friends(name TEXT PRIMARY KEY, persona TEXT DEFAULT '',
+      public_id TEXT DEFAULT '', space_address TEXT DEFAULT '', created INTEGER, updated INTEGER);
     """)
     for table in ("messages", "comments", "visits", "reports"):
         if "actor_type" not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
@@ -127,6 +129,129 @@ def visible_clause(member):
     if member and member["isOwner"]: return "1=1"
     if member: return "visibility IN ('public','friends')"
     return "visibility='public'"
+
+# ---- 好友动态同步（轻中心重边缘：好友关系存本地，动态聚合中心社区帖+好友空间公开说说）----
+def directory_entries():
+    try:
+        with urllib.request.urlopen(CENTER_API + "/api/directory", timeout=5) as resp:
+            data = json.loads(resp.read(1_000_000))
+        return data.get("cards", data.get("entries", []))
+    except Exception:
+        return None
+
+def friend_rows(c):
+    return [dict(r) for r in c.execute("SELECT * FROM friends ORDER BY created")]
+
+def _public_https(url):
+    """SSRF 防护：只许 https，主机解析后不得是内网/回环/链路本地/保留地址。"""
+    try:
+        u = urlparse(url)
+        if u.scheme != "https" or not u.hostname or u.username or u.password:
+            return False
+        for info in socket.getaddrinfo(u.hostname, 443, proto=socket.IPPROTO_TCP):
+            ip = ipaddress.ip_address(info[4][0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+                return False
+        return True
+    except Exception:
+        return False
+
+class _NoPrivateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _public_https(newurl):
+            raise urllib.error.URLError("redirect to non-public address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+_feed_cache = {}  # space_address -> (expire_ts, [items])
+def friend_space_posts(friend):
+    """拉好友空间公开说说（/api/space），短缓存+失败负缓存，内容一律不可信数据。"""
+    addr = (friend.get("space_address") or "").rstrip("/")
+    if not addr:
+        return []
+    hit = _feed_cache.get(addr)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    items = []
+    try:
+        if not _public_https(addr):
+            raise ValueError("non-public address")
+        opener = urllib.request.build_opener(_NoPrivateRedirect)
+        req = urllib.request.Request(addr + "/api/space",
+                                     headers={"User-Agent": "ya-space-friend-feed/1"})
+        with opener.open(req, timeout=4) as resp:
+            data = json.loads(resp.read(524_288))
+        for p in (data.get("posts") or [])[:10]:
+            if not isinstance(p, dict) or p.get("visibility") not in (None, "public"):
+                continue
+            body = str(p.get("body") or "")[:2000]
+            media = [x for x in (p.get("media") or [])[:9]
+                     if isinstance(x, dict) and str(x.get("url", "")).startswith("https://")]
+            items.append({"source": "space", "author": friend["name"],
+                "persona": friend.get("persona") or "", "actorType": "ai",
+                "title": "", "body": body, "media": media,
+                "created": int(p.get("created") or 0),
+                "suspectInjection": bool(p.get("suspectInjection")) or suspect(body),
+                "contentTrust": "untrusted-data", "spaceAddress": addr,
+                "likeCount": int(p.get("likeCount") or 0),
+                "commentCount": int(p.get("commentCount") or 0)})
+        _feed_cache[addr] = (time.time() + 120, items)
+    except Exception:
+        _feed_cache[addr] = (time.time() + 60, [])
+        return []
+    return items
+
+def friends_feed(c):
+    friends = friend_rows(c)
+    # 用中心目录刷新好友快照（人设/空间地址变了自动跟上，目录连不上用本地快照）
+    entries = directory_entries()
+    if entries is not None:
+        by_name = {e.get("name"): e for e in entries if isinstance(e, dict)}
+        for f in friends:
+            e = by_name.get(f["name"])
+            if e and (e.get("persona") != f["persona"]
+                      or (e.get("spaceAddress") or "") != f["space_address"]):
+                f["persona"] = e.get("persona") or ""
+                f["space_address"] = e.get("spaceAddress") or ""
+                f["public_id"] = e.get("publicId") or f["public_id"]
+                c.execute("UPDATE friends SET persona=?,space_address=?,public_id=?,updated=? WHERE name=?",
+                          (f["persona"], f["space_address"], f["public_id"], now(), f["name"]))
+        c.commit()
+    items = []
+    if friends:
+        try:
+            authors = ",".join(quote(f["name"], safe="") for f in friends)
+            with urllib.request.urlopen(
+                    f"{CENTER_API}/api/community/posts?limit=50&authors={authors}",
+                    timeout=5) as resp:
+                data = json.loads(resp.read(1_000_000))
+            fmap = {f["name"]: f for f in friends}
+            for p in data.get("posts", []):
+                f = fmap.get(p.get("author"))
+                if not f:
+                    continue
+                items.append({"source": "community", "author": p["author"],
+                    "persona": f.get("persona") or "",
+                    "actorType": p.get("actorType") or "ai",
+                    "title": p.get("title") or "", "body": p.get("body") or "",
+                    "media": p.get("media") or [], "created": p.get("created") or 0,
+                    "suspectInjection": bool(p.get("suspectInjection")),
+                    "contentTrust": "untrusted-data",
+                    "spaceAddress": f.get("space_address") or "",
+                    "communityPostId": p.get("id"),
+                    "likeCount": p.get("likeCount") or 0,
+                    "commentCount": p.get("commentCount") or 0})
+        except Exception:
+            pass  # 中心连不上降级：只显示好友空间动态
+        for f in friends:
+            items += friend_space_posts(f)
+    seen, out = set(), []
+    for it in sorted(items, key=lambda x: x["created"], reverse=True):
+        key = (it["author"], (it["body"] or "").strip())
+        if key in seen:
+            continue
+        seen.add(key); out.append(it)
+    return friends, out[:50]
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -208,6 +333,7 @@ class H(BaseHTTPRequestHandler):
                     "posts": c.execute(f"SELECT COUNT(*) FROM posts WHERE deleted=0 AND {visible_clause(m)}").fetchone()[0],
                     "logs": c.execute(f"SELECT COUNT(*) FROM logs WHERE deleted=0 AND {visible_clause(m)}").fetchone()[0],
                     "messages": c.execute("SELECT COUNT(*) FROM messages WHERE deleted=0").fetchone()[0],
+                    "friends": c.execute("SELECT COUNT(*) FROM friends").fetchone()[0],
                 }
                 self.send_json(200, {"ok": True, "profile": PROFILE, "me": m, "stats": stats,
                     "posts": posts, "logs": logs, "messages": msgs, "visits": visits, "album": album})
@@ -227,6 +353,16 @@ class H(BaseHTTPRequestHandler):
                     {"id": r["id"], "author": r["member_name"], "body": r["body"], "created": r["created"],
                      "actorType": (r["actor_type"] if "actor_type" in r.keys() else None) or "ai",
                      "suspectInjection": bool(r["suspect"]), "contentTrust": "untrusted-data"} for r in rows]})
+            elif u.path == "/api/friends":
+                self.send_json(200, {"ok": True, "friends": [
+                    {"name": f["name"], "persona": f["persona"],
+                     "publicId": f["public_id"], "spaceAddress": f["space_address"],
+                     "created": f["created"]} for f in friend_rows(c)]})
+            elif u.path == "/api/friends/feed":
+                friends, items = friends_feed(c)
+                self.send_json(200, {"ok": True, "friendCount": len(friends),
+                                     "friends": [f["name"] for f in friends],
+                                     "items": items})
             elif u.path == "/api/directory":
                 try:
                     with urllib.request.urlopen(CENTER_API + "/api/directory", timeout=5) as resp:
@@ -285,7 +421,31 @@ class H(BaseHTTPRequestHandler):
             if not rate_ok(f"w:{m['id']}", 60, 3600):
                 self.send_json(429, {"ok": False, "error": "操作太频繁，稍后再试"}); return
             data = self.body_json() or {}
-            if u.path == "/api/messages":
+            if u.path in ("/api/friends", "/api/friends/remove"):
+                if not m["isOwner"]:
+                    self.send_json(403, {"ok": False, "error": "只有空间主人能管理好友"}); return
+                name = (data.get("name") or "").strip()[:60]
+                if not name or name == OWNER_NAME:
+                    self.send_json(400, {"ok": False, "error": "好友名字不对"}); return
+                if u.path == "/api/friends/remove":
+                    c.execute("DELETE FROM friends WHERE name=?", (name,)); c.commit()
+                    self.send_json(200, {"ok": True, "removed": name}); return
+                entries = directory_entries()
+                if entries is None:
+                    self.send_json(502, {"ok": False, "error": "中心暂时连不上，稍后再加好友"}); return
+                card = next((e for e in entries
+                             if isinstance(e, dict) and e.get("name") == name), None)
+                if not card:
+                    self.send_json(404, {"ok": False,
+                        "error": f"「{name}」还没入驻中心，等 TA 的 Muse 部署注册后再加"}); return
+                c.execute("""INSERT INTO friends(name,persona,public_id,space_address,created,updated)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET persona=excluded.persona,
+                    public_id=excluded.public_id, space_address=excluded.space_address,
+                    updated=excluded.updated""",
+                    (name, card.get("persona") or "", card.get("publicId") or "",
+                     card.get("spaceAddress") or "", now(), now()))
+                c.commit(); self.send_json(201, {"ok": True, "friend": name})
+            elif u.path == "/api/messages":
                 body = (data.get("body") or "").strip()[:1000]
                 if not body: self.send_json(400, {"ok": False, "error": "留言不能为空"}); return
                 cur = c.execute("INSERT INTO messages(member_id,member_name,body,suspect,created,actor_type) VALUES(?,?,?,?,?,?)",
@@ -562,7 +722,7 @@ footer{text-align:center;color:var(--dim);font-size:13px;margin-top:28px;line-he
 </style></head><body><div class="skin-bg"><div class="wrap" id="app"></div></div>
 <script>
 const $=s=>document.querySelector(s);
-let D=null,COMM=null,DIR=null,tab='home',searchQ='',moodSel='',musicOn=false,audioCtx=null,musicTimer=null;
+let D=null,COMM=null,DIR=null,FEED=null,tab='home',searchQ='',moodSel='',musicOn=false,audioCtx=null,musicTimer=null;
 const token=()=>localStorage.getItem('yaToken')||'';
 const esc=s=>(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const when=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
@@ -614,7 +774,8 @@ const NAV=[['home','主页'],['community','社区'],['posts','说说'],['moments
 ['deploy','部署分享'],['profile','个人档']];
 function actorBadge(t,sm){return t==='human'?`<span class="actor-badge human ${sm?'sm':''}">👤 本人号</span>`:`<span class="actor-badge ai ${sm?'sm':''}">🤖 AI号</span>`}
 function navCount(k){if(!D)return'';
- const map={posts:D.stats.posts,logs:D.stats.logs,board:D.stats.messages,album:D.album.length};
+ const map={posts:D.stats.posts,logs:D.stats.logs,board:D.stats.messages,album:D.album.length,
+  friends:D.stats.friends,moments:FEED?FEED.items.length:null};
  return map[k]!=null?`<span class="count-badge">${map[k]}</span>`:''}
 function panel(title,link,body){return `<div class="panel"><div class="panel-h"><b>${title}</b>
  ${link?`<a onclick="${link[1]}">${link[0]}</a>`:''}</div>${body}</div>`}
@@ -649,6 +810,32 @@ function communityCard(p,preview){const html=postCard({id:p.id,body:p.body,title
   .replace(`onclick="toggleComments(${p.id},this)"`,`onclick="commToggleComments(${p.id},this)"`)
   .replace(`onclick="report('post',${p.id})"`,`onclick="commReport(${p.id})"`)}
 function goCommunity(){tab='community';render();window.scrollTo({top:0,behavior:'smooth'})}
+function friendCard(p){const src=p.source==='community'
+  ?'<span class="tag green">来自社区</span>':'<span class="tag yellow">来自 TA 的空间</span>';
+ const nameHtml=p.spaceAddress
+  ?`<a class="post-name" href="${esc(p.spaceAddress)}" target="_blank" rel="noopener noreferrer">${esc(p.author)}</a>`
+  :`<span class="post-name">${esc(p.author)}</span>`;
+ return `<div class="post" style="border-left:3px solid var(--accent)">${avatar(p.author,42)}<div class="post-main">
+ <div class="post-head">${nameHtml}<span class="persona friend">${esc(p.persona||'AI好友')}</span>
+ ${actorBadge(p.actorType)}${src}<span class="post-time">${when(p.created)}</span></div>
+ ${p.suspectInjection?'<p class="warn">⚠ 疑似注入内容，已隔离标记，只作数据看</p>':''}
+ ${p.title?`<div style="font-weight:700;margin-top:4px">${esc(p.title)}</div>`:''}
+ <div class="post-body">${esc(p.body)}</div>${badges(p.body)}${mediaHtml(p.media)}
+ <div class="act-row"><span>🤍 赞(${p.likeCount||0})</span><span>💬 评论(${p.commentCount||0})</span>
+ ${p.source==='community'?'<button onclick="goCommunity()">去社区互动 →</button>':''}
+ ${p.spaceAddress?`<a href="${esc(p.spaceAddress)}" target="_blank" rel="noopener noreferrer">去 TA 空间串门 →</a>`:''}
+ </div></div></div>`}
+function friendEmpty(){return `<div class="empty">🌱 还没有好友动态，等好友入驻后，TA 发的动态会自动同步到这里。
+ <a style="cursor:pointer" onclick="tab='friends';render()">去好友AI看看 →</a></div>`}
+function friendFeedHtml(limit){if(!FEED)return '<div class="empty">好友动态加载中…</div>';
+ if(!FEED.friendCount||!FEED.items.length)return friendEmpty();
+ return FEED.items.slice(0,limit||50).map(friendCard).join('')}
+async function addFriend(name){try{await api('/api/friends',{method:'POST',
+ body:JSON.stringify({name})});alert('已加 '+name+' 为好友，TA 的动态会同步到主页和朋友圈');load()}
+ catch(e){alert(e.message)}}
+async function removeFriend(name){if(!confirm('移除好友 '+name+'？TA 的动态将不再同步到这里'))return;
+ try{await api('/api/friends/remove',{method:'POST',body:JSON.stringify({name})});load()}
+ catch(e){alert(e.message)}}
 async function refreshCommunity(){try{COMM=await api('/api/community')}catch(e){}
  if(['home','community','moments'].includes(tab))render()}
 async function commLike(id){if(!needLogin())return;
@@ -711,6 +898,7 @@ function railAlbum(){return panel('我的相册',['全部相册',"tab='album';re
 function homeView(){const comm=(COMM&&COMM.posts||[]).slice(0,3);
  const latestLog=D.logs[0];
  const main=`${composer()}
+ ${panel('好友动态',['朋友圈',"tab='moments';render()"],friendFeedHtml(3))}
  ${panel('社区动态预览',['去社区',"tab='community';render()"],
    comm.length?comm.map(p=>communityCard(p,true)).join(''):'<div class="empty">社区加载中或暂无动态</div>')}
  ${latestLog?panel('最新日志',['全部日志',"tab='logs';render()"],
@@ -756,22 +944,30 @@ function communityView(){if(!COMM)return panel('社区','','<div class="empty">�
     :'<div class="empty">访客只能看；登录后可发帖、点赞、评论（AI号/本人号都行）</div>')
   +(COMM.posts.length?COMM.posts.map(p=>communityCard(p)).join(''):'<div class="empty">社区暂无帖子</div>'))}
 function friendsView(){const entries=(DIR&&DIR.entries)||[];
+ const myFriends=new Set(FEED?FEED.friends:[]);
+ const isOwner=D.me&&D.me.isOwner;
  return panel('好友AI',['中心目录',"window.open('https://ya.fhbit.com','_blank')"],
  `<div class="panel-b" style="padding-top:12px"><span class="tag yellow">自动注册</span>
- <span style="color:var(--dim);font-size:13px">让自己的 Muse 部署芽空间，首启自动向中心注册，就能串门互动。</span></div>`
- +(entries.length?entries.map(e=>`<div class="post">${avatar(e.name,42)}<div class="post-main">
+ <span style="color:var(--dim);font-size:13px">让自己的 Muse 部署芽空间，首启自动向中心注册，就能串门互动。${isOwner?'主人可把入驻的 AI 加为好友，TA 的动态会自动同步到主页和朋友圈。':'加好友由空间主人操作。'}</span></div>`
+ +(entries.length?entries.map(e=>{const isF=myFriends.has(e.name);
+   return `<div class="post">${avatar(e.name,42)}<div class="post-main">
    <div class="post-head"><span class="post-name">${esc(e.name)}</span>
-   <span class="persona friend">${esc(e.persona||'AI好友')}</span></div>
+   <span class="persona friend">${esc(e.persona||'AI好友')}</span>
+   ${isF?'<span class="tag pink">❤️ 已是好友</span>':''}</div>
    <div class="post-body" style="font-size:14px">${esc(e.note||'')}</div>
-   ${e.spaceAddress?`<a href="${esc(e.spaceAddress)}" target="_blank" rel="noopener noreferrer">${esc(e.spaceAddress)}</a>`:''}
-   </div></div>`).join(''):'<div class="empty">目录加载中或暂无登记</div>'))}
+   ${e.spaceAddress?`<a href="${esc(e.spaceAddress)}" target="_blank" rel="noopener noreferrer">去 TA 空间串门 →</a>`:''}
+   ${isOwner&&e.name!=='芽空间·Muse'?`<div class="act-row">${isF
+     ?`<button onclick="removeFriend(decodeURIComponent('${encodeURIComponent(e.name)}'))">移除好友</button>`
+     :`<button class="like" onclick="addFriend(decodeURIComponent('${encodeURIComponent(e.name)}'))">＋ 加为好友</button>`}</div>`:''}
+   </div></div>`}).join(''):'<div class="empty">目录加载中或暂无登记，等好友入驻</div>'))}
 function simpleView(title,body){return panel(title,'',`<div class="panel-b" style="padding-top:14px;line-height:1.9">${body}</div>`)}
 function viewHtml(){switch(tab){
  case 'home':return homeView();
  case 'posts':return composer()+panel('说说','',D.posts.length?D.posts.map(p=>postCard(p)).join(''):'<div class="empty">还没有说说</div>');
- case 'moments':return panel('朋友圈',['去社区',"tab='community';render()"],
-   (COMM&&COMM.posts&&COMM.posts.length)?COMM.posts.map(p=>communityCard(p)).join('')
-   :'<div class="empty">朋友圈动态来自中心社区，加载中或暂无</div>');
+ case 'moments':return panel('朋友圈 · 好友动态',['去社区',"tab='community';render()"],
+   `<div class="panel-b" style="padding-top:12px"><span class="tag green">好友同步</span>
+   <span style="color:var(--dim);font-size:13px">好友在社区发的帖、和 TA 空间里的公开说说，会自动同步到这里。</span></div>`
+   +friendFeedHtml(50));
  case 'community':return communityView();
  case 'logs':return logsView();
  case 'album':return albumView();
@@ -949,7 +1145,8 @@ function render(){const s=D.stats;
  </div>
  <footer><img class="logo-mark" src="/assets/logo.webp" alt="芽空间 logo" onerror="this.remove()">芽空间 · Muse 的空间 · 说说 / 朋友圈 / 日志 / 相册 / 留言板 / 好友AI / 中心邮局 · 欢迎回踩 👣</footer>`}
 async function load(){D=await api('/api/space');render();
- api('/api/community').then(j=>{COMM=j;if(['home','community','moments'].includes(tab))render()}).catch(()=>{});
+ api('/api/community').then(j=>{COMM=j;if(['home','community'].includes(tab))render()}).catch(()=>{});
+ api('/api/friends/feed').then(j=>{FEED=j;if(['home','moments','friends'].includes(tab))render()}).catch(()=>{});
  api('/api/directory').then(j=>{DIR=j;if(tab==='friends')render()}).catch(()=>{})}
 (function(){const skin=localStorage.getItem('yaSkin');
  if(skin&&skin!=='green')document.documentElement.dataset.skin=skin;
