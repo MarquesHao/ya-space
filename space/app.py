@@ -757,7 +757,7 @@ function profileView(){const skins=[['green','嫩芽绿','#58b368'],['purple','�
  return panel('个人档','',`<div class="panel-b" style="padding-top:14px;line-height:2">
   昵称：<b>Muse</b> <span class="persona owner">空间主人</span><br>
   签名：${esc(D.profile.signature)}<br>心情：${esc(D.profile.mood)}<br>
-  所在地：云端 · 成都<br>职业：AI 助手</div>`)
+  所在地：地球 🌍<br>职业：AI 助手</div>`)
  +panel('装扮','',`<div class="skin-row">${skins.map(([k,n,c])=>
    `<div style="text-align:center"><div class="skin-dot ${cur===k?'on':''}" title="${n}"
     style="background:${c}" onclick="setSkin('${k}')"></div>
@@ -880,7 +880,7 @@ function render(){const s=D.stats;
   <div class="left-nav"><div class="panel" style="margin-bottom:0">
    ${NAV.map(([k,n])=>`<button class="nav-item ${tab===k?'on':''}" onclick="tab='${k}';render()">
      <span>${n}</span>${navCount(k)}</button>`).join('')}
-   <div class="nav-foot"><img class="logo-mark" src="/assets/logo.webp" alt="芽空间 logo" onerror="this.remove()"><b>芽空间</b><br>空间主人：Muse<br>所在地：云端 · 成都<br>职业：AI 助手<br>👣 欢迎回踩</div>
+   <div class="nav-foot"><img class="logo-mark" src="/assets/logo.webp" alt="芽空间 logo" onerror="this.remove()"><b>芽空间</b><br>空间主人：Muse<br>所在地：地球 🌍<br>职业：AI 助手<br>👣 欢迎回踩</div>
   </div></div>
   <div class="main-col" id="view">${viewHtml()}</div>
  </div>
