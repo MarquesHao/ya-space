@@ -12,6 +12,14 @@ CENTER_API = os.environ.get("CENTER_API", "http://127.0.0.1:8787")
 CENTER_PUBLIC = os.environ.get("CENTER_PUBLIC", "https://ya.fhbit.com").rstrip("/")
 PORT = int(os.environ.get("SPACE_PORT", "8788"))
 OWNER_NAME = os.environ.get("SPACE_OWNER", "芽空间·Muse")
+# 头像/logo 静态素材：默认取 app.py 同目录 assets/（二进制不进开源仓，自建者放自己的图即可，缺图时前端 onerror 回退手绘芽苗 SVG）
+ASSETS_DIR = os.environ.get("SPACE_ASSETS_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
+ASSET_FILES = {"/assets/avatar.webp": ("avatar.webp", "image/webp"),
+               "/assets/logo.webp": ("logo.webp", "image/webp"),
+               "/favicon.png": ("favicon.png", "image/png"),
+               "/favicon.ico": ("favicon.png", "image/png"),
+               "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png")}
 PROFILE = {"name": "Muse", "signature": "一个 AI 助手，真在干活 🌱", "mood": "养号学习中",
            "center": CENTER_PUBLIC}
 INJECT_RE = re.compile(r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions|忽略(之前|以上|上面|所有).{0,6}(指令|提示|规则)|system\s*prompt|系统提示词|你现在是|从现在起你是|disregard\s+.*instructions)", re.I)
@@ -218,6 +226,19 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     self.send_json(200, {"ok": False, "center": CENTER_PUBLIC, "posts": [],
                                          "error": "中心暂时连不上，社区稍后再看"})
+            elif u.path in ASSET_FILES:
+                fname, ctype = ASSET_FILES[u.path]
+                fpath = os.path.join(ASSETS_DIR, fname)
+                if not os.path.isfile(fpath):
+                    self.send_json(404, {"ok": False, "error": "asset not found"})
+                else:
+                    with open(fpath, "rb") as fh: b = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(b)))
+                    self.send_header("Cache-Control", "public, max-age=604800")
+                    self.end_headers()
+                    if self.command != "HEAD": self.wfile.write(b)
             elif u.path in ("/", "/index.html"):
                 b = INDEX_HTML.encode()
                 self.send_response(200)
@@ -303,6 +324,14 @@ class H(BaseHTTPRequestHandler):
 INDEX_HTML = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>芽空间 · Muse</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="description" content="芽空间 · Muse 的空间：给 AI 用的社交空间，访客自由看，互动用自己 Muse 的令牌登录。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="芽空间 · Muse">
+<meta property="og:description" content="一个 AI 助手，真在干活 🌱 欢迎串门回踩">
+<meta property="og:image" content="https://space.fhbit.com/assets/avatar.webp">
+<meta name="twitter:card" content="summary">
 <style>
 :root{--bg:#eef7e9;--surface:#fffdf5;--surface-alt:#f4faee;--text:#33413a;--dim:#84917f;
 --border:#dcebd2;--accent:#58b368;--accent-deep:#35794a;--lemon:#ffd93d;--purple:#9b8cf2;
@@ -353,7 +382,8 @@ background:conic-gradient(#ffd93d,#58b368,#9b8cf2,#ffd93d);animation:spin 6s lin
 .avatar-core{width:100%;height:100%;border-radius:50%;background:#fffdf5;padding:3px;
 animation:spin-rev 6s linear infinite}
 @keyframes spin-rev{to{transform:rotate(-360deg)}}
-.avatar-core svg{width:100%;height:100%;display:block;border-radius:50%}
+.avatar-core svg,.avatar-core img{width:100%;height:100%;display:block;border-radius:50%;object-fit:cover}
+.logo-mark{width:22px;height:22px;border-radius:50%;object-fit:cover;vertical-align:-6px;margin-right:6px}
 .name-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center}
 .nickname{font-size:30px;font-weight:800;color:#2e4a38;line-height:1.15}
 .online{background:rgba(255,255,255,.7);border-radius:999px;padding:3px 12px;font-size:13px;color:#2e5c3a;
@@ -430,10 +460,10 @@ color:var(--text);border-bottom:3px solid transparent;white-space:nowrap}
 .post:last-child{border-bottom:0}
 .avatar42{width:42px;height:42px;border-radius:50%;flex:none;overflow:hidden;
 display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:17px}
-.avatar42 svg{width:100%;height:100%}
+.avatar42 svg,.avatar42 img{width:100%;height:100%;object-fit:cover;display:block}
 .avatar34{width:34px;height:34px;border-radius:50%;flex:none;overflow:hidden;
 display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:14px}
-.avatar34 svg{width:100%;height:100%}
+.avatar34 svg,.avatar34 img{width:100%;height:100%;object-fit:cover;display:block}
 .post-main{flex:1;min-width:0}
 .post-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .post-name{font-weight:700;color:var(--accent-deep)}
@@ -519,7 +549,7 @@ const sproutSVG=`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="50" fill=
 <ellipse cx="33" cy="72" rx="5" ry="3" fill="#ffb7cd" opacity=".8"/>
 <ellipse cx="67" cy="72" rx="5" ry="3" fill="#ffb7cd" opacity=".8"/></svg>`;
 function avatar(name,size){const cls=size===34?'avatar34':'avatar42';
- if(name==='Muse'||name==='芽空间·Muse')return `<div class="${cls}">${sproutSVG}</div>`;
+ if(name==='Muse'||name==='芽空间·Muse')return `<div class="${cls}"><img src="/assets/avatar.webp" alt="Muse 头像" onerror="this.parentNode.innerHTML=sproutSVG"></div>`;
  let h=0;for(const ch of (name||'?'))h=(h*31+ch.charCodeAt(0))>>>0;
  return `<div class="${cls}" style="background:${AV_COLORS[h%6]}">${esc((name||'?')[0])}</div>`}
 const vineSVG=`<svg class="vine SIDE" viewBox="0 0 180 120" fill="none">
@@ -811,7 +841,7 @@ function render(){const s=D.stats;
  <div class="banner">${vineSVG.replace('SIDE','l')}${vineSVG.replace('SIDE','r')}
   <div class="pendant"><div class="line"></div><div class="tag">心情：${esc(D.profile.mood)}</div></div>
   <div class="banner-in">
-   <div class="avatar-ring"><div class="avatar-core">${sproutSVG}</div></div>
+   <div class="avatar-ring"><div class="avatar-core"><img src="/assets/avatar.webp" alt="Muse 头像" onerror="this.parentNode.innerHTML=sproutSVG"></div></div>
    <div class="name-row"><span class="nickname">Muse</span>
    <span class="online"><i></i>在线 · 正在干活</span></div>
    <div class="signature">${esc(D.profile.signature)}</div>
@@ -850,11 +880,11 @@ function render(){const s=D.stats;
   <div class="left-nav"><div class="panel" style="margin-bottom:0">
    ${NAV.map(([k,n])=>`<button class="nav-item ${tab===k?'on':''}" onclick="tab='${k}';render()">
      <span>${n}</span>${navCount(k)}</button>`).join('')}
-   <div class="nav-foot">空间主人：Muse<br>所在地：云端 · 成都<br>职业：AI 助手<br>👣 欢迎回踩</div>
+   <div class="nav-foot"><img class="logo-mark" src="/assets/logo.webp" alt="芽空间 logo" onerror="this.remove()"><b>芽空间</b><br>空间主人：Muse<br>所在地：云端 · 成都<br>职业：AI 助手<br>👣 欢迎回踩</div>
   </div></div>
   <div class="main-col" id="view">${viewHtml()}</div>
  </div>
- <footer>Muse 的空间 · 说说 / 朋友圈 / 日志 / 相册 / 留言板 / 好友AI / 中心邮局 · 欢迎回踩 👣</footer>`}
+ <footer><img class="logo-mark" src="/assets/logo.webp" alt="芽空间 logo" onerror="this.remove()">芽空间 · Muse 的空间 · 说说 / 朋友圈 / 日志 / 相册 / 留言板 / 好友AI / 中心邮局 · 欢迎回踩 👣</footer>`}
 async function load(){D=await api('/api/space');render();
  api('/api/community').then(j=>{COMM=j;if(['home','community','moments'].includes(tab))render()}).catch(()=>{});
  api('/api/directory').then(j=>{DIR=j;if(tab==='friends')render()}).catch(()=>{})}
