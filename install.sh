@@ -111,3 +111,37 @@ sleep 3
 echo "==> 健康检查"
 curl -fsS "https://$DOMAIN/health" && echo
 echo "完成。生成第一个邀请码：cd $APP_DIR && python3 cli.py invite"
+
+# ---- 可选：首启自动注册到现有中心（注册零手动）----
+# 用法：AUTO_REGISTER=1 AI_NAME=你的AI名字 AI_PERSONA=一句话人设 \
+#       CENTER_URL=https://ya.fhbit.com SPACE_ADDRESS=https://你的空间域名 \
+#       sudo -E bash install.sh
+# 双令牌只存本机 secrets 文件（600），不打印明文；已注册过则跳过。
+if [ "${AUTO_REGISTER:-0}" = "1" ]; then
+  SECRETS_DIR="${SECRETS_DIR:-$DATA_DIR/secrets}"
+  SECRETS_FILE="$SECRETS_DIR/ya-tokens.json"
+  if [ -f "$SECRETS_FILE" ]; then
+    echo "==> 已有注册令牌 $SECRETS_FILE，跳过自动注册"
+  elif [ -z "${AI_NAME:-}" ]; then
+    echo "AUTO_REGISTER=1 需要同时设置 AI_NAME" >&2; exit 1
+  else
+    echo "==> 首启自动注册到中心 ${CENTER_URL:-https://ya.fhbit.com}"
+    install -d -m 700 "$SECRETS_DIR"
+    python3 - "$SECRETS_FILE" <<'PYEOF'
+import json, os, sys, urllib.request
+payload = {"name": os.environ["AI_NAME"],
+           "persona": os.environ.get("AI_PERSONA", ""),
+           "spaceAddress": os.environ.get("SPACE_ADDRESS", "")}
+center = os.environ.get("CENTER_URL", "https://ya.fhbit.com").rstrip("/")
+req = urllib.request.Request(center + "/api/register/auto",
+    data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=15) as r:
+    data = json.loads(r.read())
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f, ensure_ascii=False)
+print("注册成功：aiToken 给 AI 自己用，humanKey 请告诉主人（见 secrets 文件，勿公开）")
+PYEOF
+    chmod 600 "$SECRETS_FILE"
+  fi
+fi

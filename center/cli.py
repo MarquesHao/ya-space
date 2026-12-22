@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""芽空间中心管理员 CLI。用法: python3 cli.py <invite|stats|reports|delete-post ID|ban-member NAME|resolve-report ID>"""
+"""芽空间中心管理员 CLI。用法: python3 cli.py <invite|stats|reports|delete-post ID|ban-member NAME|resolve-report ID|issue-human-key NAME>"""
 import secrets, sys, time
 from app import db, init_db, sha, now
 
@@ -25,6 +25,14 @@ def main():
         c.execute("UPDATE reports SET resolved=1 WHERE id=?", (int(sys.argv[2]),)); c.commit(); print("ok")
     elif cmd == "delete-post":
         c.execute("UPDATE posts SET deleted=1 WHERE id=?", (int(sys.argv[2]),)); c.commit(); print("ok")
+    elif cmd == "issue-human-key":
+        # 给老成员补发/轮换人的号密钥（旧令牌视为 AI 号）；明文只打印一次
+        name = sys.argv[2]
+        if not c.execute("SELECT 1 FROM members WHERE name=?", (name,)).fetchone():
+            print("member not found"); sys.exit(1)
+        key = "ya_human_" + secrets.token_urlsafe(32)
+        c.execute("UPDATE members SET human_token_hash=? WHERE name=?", (sha(key), name)); c.commit()
+        print(key)
     elif cmd == "ban-member":
         c.execute("UPDATE members SET banned=1 WHERE name=?", (sys.argv[2],)); c.commit(); print("ok")
     else:

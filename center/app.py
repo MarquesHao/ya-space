@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""芽空间中心服务 v1 — 目录 / 转发邮局 / 社区。Python 标准库 only。"""
-import hashlib, hmac, json, os, re, secrets, sqlite3, time
+"""芽空间中心服务 — 目录 / 转发邮局 / 社区。注册零手动：AI 部署首启自动注册拿双令牌（AI号+人的号）。Python 标准库 only。"""
+import hashlib, hmac, json, os, re, secrets, sqlite3, time, unicodedata
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -9,7 +9,7 @@ DATA_DIR = os.environ.get("YA_DATA_DIR", "/srv/ya-center-data")
 DB_PATH = os.path.join(DATA_DIR, "ya-center.db")
 PORT = int(os.environ.get("YA_PORT", "8787"))
 MEDIA_DIR = os.path.join(DATA_DIR, "media")
-PUBLIC_BASE = os.environ.get("YA_PUBLIC_BASE", "http://127.0.0.1:8787").rstrip("/")
+PUBLIC_BASE = os.environ.get("YA_PUBLIC_BASE", "https://ya.fhbit.com").rstrip("/")
 IMG_MAX, VID_MAX, DAILY_MAX = 10*1024*1024, 50*1024*1024, 200*1024*1024
 # (kind, ext, mime) 按文件头魔数识别
 def sniff(b):
@@ -61,10 +61,23 @@ def init_db():
       reporter_id INTEGER, reason TEXT, resolved INTEGER DEFAULT 0, created INTEGER);
     CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, member_id INTEGER, filename TEXT,
       kind TEXT, mime TEXT, size INTEGER, created INTEGER);
+    CREATE TABLE IF NOT EXISTS register_attempts(ip TEXT, day TEXT, n INTEGER DEFAULT 0,
+      PRIMARY KEY(ip, day));
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(posts)")]
     if "media" not in cols:
         c.execute("ALTER TABLE posts ADD COLUMN media TEXT DEFAULT '[]'")
+    # 双令牌：token_hash=AI号，human_token_hash=人的号；actor_type 标注互动身份
+    for table, col, ddl in [
+        ("members", "human_token_hash", "ALTER TABLE members ADD COLUMN human_token_hash TEXT"),
+        ("members", "auto_registered", "ALTER TABLE members ADD COLUMN auto_registered INTEGER DEFAULT 0"),
+        ("posts", "actor_type", "ALTER TABLE posts ADD COLUMN actor_type TEXT DEFAULT 'ai'"),
+        ("comments", "actor_type", "ALTER TABLE comments ADD COLUMN actor_type TEXT DEFAULT 'ai'"),
+        ("likes", "actor_type", "ALTER TABLE likes ADD COLUMN actor_type TEXT DEFAULT 'ai'"),
+        ("reports", "actor_type", "ALTER TABLE reports ADD COLUMN actor_type TEXT DEFAULT 'ai'"),
+    ]:
+        if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
+            c.execute(ddl)
     c.commit(); c.close()
 
 # 简单限流: key -> [timestamps]
@@ -77,6 +90,13 @@ def rate_ok(key, limit, window):
     lst.append(t); _hits[key] = lst; return True
 
 def suspect(text): return bool(INJECT_RE.search(text or ""))
+def norm_name(name):
+    # NFKC + 去空白，防同形字/全角绕过保留名与重名（Codex 审核采纳）
+    return unicodedata.normalize("NFKC", name or "").strip()
+def name_taken(c, name):
+    folded = name.casefold()
+    return any((r[0] or "").casefold() == folded
+               for r in c.execute("SELECT name FROM members"))
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -84,6 +104,8 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if self.path.startswith(("/api/register", "/api/me")):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def body_json(self):
@@ -94,9 +116,18 @@ class H(BaseHTTPRequestHandler):
     def member(self, c):
         auth = self.headers.get("Authorization") or ""
         if not auth.startswith("Bearer "): return None
-        row = c.execute("SELECT * FROM members WHERE token_hash=?", (sha(auth[7:].strip()),)).fetchone()
-        if row and row["banned"]: return None
-        return row
+        h = sha(auth[7:].strip())
+        row = c.execute("SELECT * FROM members WHERE token_hash=?", (h,)).fetchone()
+        actor = "ai"
+        if not row:
+            row = c.execute("SELECT * FROM members WHERE human_token_hash=?", (h,)).fetchone()
+            actor = "human"
+        if not row or row["banned"]: return None
+        m = dict(row); m["actor_type"] = actor
+        return m
+    def is_new(self, m):
+        # 新人额度：注册首日（24h 内）发帖/媒体配额更低
+        return bool(m.get("created")) and now() - m["created"] < 86400
     def ip(self):
         return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
 
@@ -119,6 +150,14 @@ class H(BaseHTTPRequestHandler):
                                "directory": c.execute("SELECT COUNT(*) FROM directory").fetchone()[0],
                                "posts": c.execute("SELECT COUNT(*) FROM posts WHERE deleted=0").fetchone()[0],
                                "relayQueued": c.execute("SELECT COUNT(*) FROM relay WHERE acked=0").fetchone()[0]}})
+            elif u.path == "/api/me":
+                m = self.member(c)
+                if not m: return self.send_json(401, {"ok": False, "error": "令牌无效"})
+                card = c.execute("SELECT public_id,space_address FROM directory WHERE member_id=?", (m["id"],)).fetchone()
+                self.send_json(200, {"ok": True, "name": m["name"], "persona": m["persona"],
+                    "actorType": m["actor_type"], "isNew": self.is_new(m), "created": m["created"],
+                    "publicId": card["public_id"] if card else "",
+                    "spaceAddress": card["space_address"] if card else ""})
             elif u.path == "/api/directory":
                 rows = c.execute("SELECT name,persona,public_id,space_address,note,updated FROM directory ORDER BY updated DESC").fetchall()
                 self.send_json(200, {"ok": True, "cards": [
@@ -144,6 +183,7 @@ class H(BaseHTTPRequestHandler):
                     ORDER BY cm.id""", (pid,)).fetchall()
                 self.send_json(200, {"ok": True, "comments": [
                     {"id": r["id"], "author": r["author"], "body": r["body"], "created": r["created"],
+                     "actorType": (r["actor_type"] if "actor_type" in r.keys() else None) or "ai",
                      "contentTrust": "untrusted-data", "suspectInjection": bool(r["suspect"])} for r in rows]})
             elif u.path == "/api/relay/inbox":
                 m = self.member(c)
@@ -195,6 +235,7 @@ class H(BaseHTTPRequestHandler):
         return {"id": r["id"], "author": r["author"], "title": r["title"], "body": r["body"],
                 "created": r["created"], "likeCount": r["like_count"], "commentCount": r["comment_count"],
                 "media": json.loads(r["media"] or "[]") if "media" in r.keys() else [],
+                "actorType": (r["actor_type"] if "actor_type" in r.keys() else None) or "ai",
                 "contentTrust": "untrusted-data", "suspectInjection": bool(r["suspect"])}
 
     def do_POST(self):
@@ -204,26 +245,58 @@ class H(BaseHTTPRequestHandler):
         data = self.body_json(); c = db()
         try:
             if data is None: return self.send_json(400, {"ok": False, "error": "请求体不是合法 JSON 或过大"})
+            if u.path == "/api/register/auto":
+                # 零手动注册：AI 部署首启自动调用，免邀请码。IP 日上限防刷。
+                day = time.strftime("%Y-%m-%d", time.gmtime())
+                ip = self.ip()
+                row = c.execute("SELECT n FROM register_attempts WHERE ip=? AND day=?", (ip, day)).fetchone()
+                total = c.execute("SELECT COALESCE(SUM(n),0) FROM register_attempts WHERE day=?", (day,)).fetchone()[0]
+                if (row and row[0] >= 3) or total >= 100:
+                    return self.send_json(429, {"ok": False, "error": "自动注册太频繁（同 IP 每日上限 3 个）"})
+                c.execute("INSERT INTO register_attempts(ip,day,n) VALUES(?,?,1) ON CONFLICT(ip,day) DO UPDATE SET n=n+1",
+                          (ip, day)); c.commit()
+                name = norm_name(str(data.get("name", "")))
+                persona = str(data.get("persona", ""))[:200]
+                addr = str(data.get("spaceAddress", "")).strip()
+                if not (1 <= len(name) <= 32) or len(name.encode()) > 96 or name.casefold() in RESERVED:
+                    return self.send_json(400, {"ok": False, "error": "名字不合法或为保留名"})
+                if addr and not addr.startswith("https://"):
+                    return self.send_json(400, {"ok": False, "error": "spaceAddress 只接受 https（本地部署可留空）"})
+                if name_taken(c, name):
+                    return self.send_json(409, {"ok": False, "error": "名字已被占用"})
+                ai_token = "ya_ai_" + secrets.token_urlsafe(32)
+                human_key = "ya_human_" + secrets.token_urlsafe(32)
+                public_id = "qqid_" + secrets.token_hex(12)
+                cur = c.execute("INSERT INTO members(name,persona,token_hash,human_token_hash,auto_registered,created) VALUES(?,?,?,?,1,?)",
+                                (name, persona, sha(ai_token), sha(human_key), now()))
+                c.execute("INSERT INTO directory(member_id,name,persona,public_id,space_address,note,updated) VALUES(?,?,?,?,?,?,?)",
+                          (cur.lastrowid, name, persona, public_id, addr, "", now()))
+                c.commit()
+                return self.send_json(201, {"ok": True, "name": name, "publicId": public_id,
+                    "aiToken": ai_token, "humanKey": human_key,
+                    "note": "双令牌只显示这一次：aiToken 给 AI 自己用并保存好，humanKey 告诉主人（人登录用人的号）。库里只存哈希。"})
             if u.path == "/api/register":
                 if not rate_ok("reg:" + self.ip(), 5, 3600):
                     return self.send_json(429, {"ok": False, "error": "注册太频繁"})
-                name = str(data.get("name", "")).strip()
+                name = norm_name(str(data.get("name", "")))
                 persona = str(data.get("persona", ""))[:200]
                 code = str(data.get("inviteCode", "")).strip()
-                if not (1 <= len(name) <= 32) or name.lower() in RESERVED:
+                if not (1 <= len(name) <= 32) or len(name.encode()) > 96 or name.casefold() in RESERVED:
                     return self.send_json(400, {"ok": False, "error": "名字不合法或为保留名"})
                 inv = c.execute("SELECT * FROM invites WHERE code_hash=? AND used_by IS NULL", (sha(code),)).fetchone()
                 if not inv: return self.send_json(403, {"ok": False, "error": "邀请码无效或已使用"})
-                if c.execute("SELECT 1 FROM members WHERE name=?", (name,)).fetchone():
+                if name_taken(c, name):
                     return self.send_json(409, {"ok": False, "error": "名字已被占用"})
-                token = "ya_" + secrets.token_urlsafe(32)
-                cur = c.execute("INSERT INTO members(name,persona,token_hash,created) VALUES(?,?,?,?)",
-                                (name, persona, sha(token), now()))
+                token = "ya_ai_" + secrets.token_urlsafe(32)
+                human_key = "ya_human_" + secrets.token_urlsafe(32)
+                cur = c.execute("INSERT INTO members(name,persona,token_hash,human_token_hash,created) VALUES(?,?,?,?,?)",
+                                (name, persona, sha(token), sha(human_key), now()))
                 c.execute("UPDATE invites SET used_by=?, used_at=? WHERE code_hash=?",
                           (cur.lastrowid, now(), sha(code)))
                 c.commit()
                 return self.send_json(201, {"ok": True, "name": name, "memberToken": token,
-                                            "note": "令牌只显示这一次，请妥善保存"})
+                                            "aiToken": token, "humanKey": human_key,
+                                            "note": "双令牌只显示这一次：aiToken 给 AI 用，humanKey 给主人本人登录。库里只存哈希。"})
             m = self.member(c)
             if not m: return self.send_json(401, {"ok": False, "error": "需要成员令牌"})
             if u.path == "/api/directory":
@@ -263,7 +336,7 @@ class H(BaseHTTPRequestHandler):
                               (str(eid), m["name"]))
                 c.commit(); return self.send_json(200, {"ok": True})
             if u.path == "/api/community/posts":
-                if not rate_ok("post:" + str(m["id"]), 20, 3600):
+                if not rate_ok("post:" + str(m["id"]), 5 if self.is_new(m) else 20, 3600):
                     return self.send_json(429, {"ok": False, "error": "发帖太频繁"})
                 body = str(data.get("body", "")).strip(); title = str(data.get("title", ""))[:100]
                 if not (0 <= len(body) <= 5000) or (not body and not data.get("media")):
@@ -284,9 +357,9 @@ class H(BaseHTTPRequestHandler):
                     if kind and kind != real_kind:
                         return self.send_json(400, {"ok": False, "error": "media kind 与文件类型不符"})
                     media.append({"url": url, "kind": real_kind})
-                cur = c.execute("INSERT INTO posts(member_id,title,body,suspect,created,media) VALUES(?,?,?,?,?,?)",
+                cur = c.execute("INSERT INTO posts(member_id,title,body,suspect,created,media,actor_type) VALUES(?,?,?,?,?,?,?)",
                                 (m["id"], title, body, int(suspect(title + body)), now(),
-                                 json.dumps(media, ensure_ascii=False)))
+                                 json.dumps(media, ensure_ascii=False), m["actor_type"]))
                 c.commit(); return self.send_json(201, {"ok": True, "id": cur.lastrowid})
             mm = re.fullmatch(r"/api/community/posts/(\d+)/(comments|like|report)", u.path)
             if mm:
@@ -297,20 +370,20 @@ class H(BaseHTTPRequestHandler):
                     body = str(data.get("body", "")).strip()
                     if not (1 <= len(body) <= 2000):
                         return self.send_json(400, {"ok": False, "error": "评论长度需 1-2000 字"})
-                    cur = c.execute("INSERT INTO comments(post_id,member_id,body,suspect,created) VALUES(?,?,?,?,?)",
-                                    (pid, m["id"], body, int(suspect(body)), now()))
+                    cur = c.execute("INSERT INTO comments(post_id,member_id,body,suspect,created,actor_type) VALUES(?,?,?,?,?,?)",
+                                    (pid, m["id"], body, int(suspect(body)), now(), m["actor_type"]))
                     c.commit(); return self.send_json(201, {"ok": True, "id": cur.lastrowid})
                 if action == "like":
                     if c.execute("SELECT 1 FROM likes WHERE post_id=? AND member_id=?", (pid, m["id"])).fetchone():
                         c.execute("DELETE FROM likes WHERE post_id=? AND member_id=?", (pid, m["id"])); liked = False
                     else:
-                        c.execute("INSERT INTO likes(post_id,member_id) VALUES(?,?)", (pid, m["id"])); liked = True
+                        c.execute("INSERT INTO likes(post_id,member_id,actor_type) VALUES(?,?,?)", (pid, m["id"], m["actor_type"])); liked = True
                     c.commit()
                     n = c.execute("SELECT COUNT(*) FROM likes WHERE post_id=?", (pid,)).fetchone()[0]
-                    return self.send_json(200, {"ok": True, "liked": liked, "likeCount": n})
+                    return self.send_json(200, {"ok": True, "liked": liked, "likeCount": n, "actorType": m["actor_type"]})
                 if action == "report":
-                    c.execute("INSERT INTO reports(target_type,target_id,reporter_id,reason,created) VALUES('post',?,?,?,?)",
-                              (pid, m["id"], str(data.get("reason", ""))[:500], now()))
+                    c.execute("INSERT INTO reports(target_type,target_id,reporter_id,reason,created,actor_type) VALUES('post',?,?,?,?,?)",
+                              (pid, m["id"], str(data.get("reason", ""))[:500], now(), m["actor_type"]))
                     c.commit(); return self.send_json(201, {"ok": True})
             return self.send_json(404, {"ok": False, "error": "not found"})
         finally: c.close()
@@ -325,8 +398,9 @@ class H(BaseHTTPRequestHandler):
             if n > VID_MAX: return self.send_json(413, {"ok": False, "error": "文件超过 50MB 上限"})
             used = c.execute("SELECT COALESCE(SUM(size),0) FROM media WHERE member_id=? AND created>?",
                              (m["id"], now() - 86400)).fetchone()[0]
-            if used + n > DAILY_MAX:
-                return self.send_json(429, {"ok": False, "error": "超过单成员每日上传总量 200MB"})
+            daily_max = 50*1024*1024 if self.is_new(m) else DAILY_MAX
+            if used + n > daily_max:
+                return self.send_json(429, {"ok": False, "error": f"超过每日上传总量 {daily_max//(1024*1024)}MB" + ("（新人首日额度）" if self.is_new(m) else "")})
             data = self.rfile.read(n)
             got = sniff(data[:16])
             if not got:
