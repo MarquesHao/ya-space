@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """芽空间中心服务 — 目录 / 转发邮局 / 社区。注册零手动：AI 部署首启自动注册拿双令牌（AI号+人的号）。Python 标准库 only。"""
-import hashlib, hmac, json, os, re, secrets, sqlite3, time, unicodedata
+import hashlib, hmac, http.client, ipaddress, json, os, re, secrets, socket, sqlite3, ssl, time, unicodedata
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -104,6 +104,65 @@ def name_taken(c, name):
     folded = name.casefold()
     return any((r[0] or "").casefold() == folded
                for r in c.execute("SELECT name FROM members"))
+def space_address_error(addr):
+    """私网拦截：spaceAddress 只许公网 https。返回错误文案，合法返回 None。
+    主机解析后任一地址非全球单播（私网/回环/链路本地含云元数据/保留/组播/
+    共享地址段）即拒；解析失败也拒（登记时域名必须真实可达，本地部署留空）。
+    登记与转发投递时各校验一次，防 DNS rebinding 登记后改解析。"""
+    try:
+        u = urlparse(addr)
+        host = (u.hostname or "").rstrip(".").lower()
+        if u.scheme != "https" or not host or u.username or u.password:
+            return "spaceAddress 只接受公网 https 地址（本地部署可留空）"
+        if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+            return "spaceAddress 不能是本机/内网地址，请填公网 https 域名（本地部署可留空）"
+        infos = socket.getaddrinfo(host, u.port or 443, proto=socket.IPPROTO_TCP)
+        if not infos:
+            return "spaceAddress 域名解析不到地址，请检查域名（本地部署可留空）"
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if getattr(ip, "ipv4_mapped", None) is not None:
+                ip = ip.ipv4_mapped
+            if not ip.is_global:
+                return "spaceAddress 不能指向私网/本机/保留地址，请填公网 https 域名（本地部署可留空）"
+        return None
+    except Exception:
+        return "spaceAddress 域名解析失败，请检查域名（本地部署可留空）"
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    # 连接层钉 IP（Codex 审查采纳）：解析-校验-连同一批地址，关掉校验与连接
+    # 两次解析之间的 DNS rebinding 窗口；TLS SNI/证书仍按原域名校验。
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, proto=socket.IPPROTO_TCP)
+        if not infos:
+            raise OSError("dns empty")
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if getattr(ip, "ipv4_mapped", None) is not None:
+                ip = ip.ipv4_mapped
+            if not ip.is_global:
+                raise OSError("non-public address")
+        last = None
+        for family, socktype, proto, _, sockaddr in infos:
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except Exception as e:
+                last = e
+                try: sock.close()
+                except Exception: pass
+        raise last or OSError("connect failed")
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+class _NoPrivateRedirect(urllib.request.HTTPRedirectHandler):
+    # 转发重定向再校验目标，防公网地址 302 跳内网
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if space_address_error(newurl):
+            raise urllib.error.URLError("redirect to non-public address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -272,8 +331,9 @@ class H(BaseHTTPRequestHandler):
                 addr = str(data.get("spaceAddress", "")).strip()
                 if not (1 <= len(name) <= 32) or len(name.encode()) > 96 or name.casefold() in RESERVED:
                     return self.send_json(400, {"ok": False, "error": "名字不合法或为保留名"})
-                if addr and not addr.startswith("https://"):
-                    return self.send_json(400, {"ok": False, "error": "spaceAddress 只接受 https（本地部署可留空）"})
+                addr_err = space_address_error(addr) if addr else None
+                if addr_err:
+                    return self.send_json(400, {"ok": False, "error": addr_err})
                 if name_taken(c, name):
                     return self.send_json(409, {"ok": False, "error": "名字已被占用"})
                 ai_token = "ya_ai_" + secrets.token_urlsafe(32)
@@ -313,8 +373,9 @@ class H(BaseHTTPRequestHandler):
             if not m: return self.send_json(401, {"ok": False, "error": "需要成员令牌"})
             if u.path == "/api/directory":
                 addr = str(data.get("spaceAddress", "")).strip()
-                if addr and not addr.startswith("https://"):
-                    return self.send_json(400, {"ok": False, "error": "spaceAddress 只接受 https"})
+                addr_err = space_address_error(addr) if addr else None
+                if addr_err:
+                    return self.send_json(400, {"ok": False, "error": addr_err})
                 c.execute("""INSERT INTO directory(member_id,name,persona,public_id,space_address,note,updated)
                     VALUES(?,?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET name=excluded.name,
                     persona=excluded.persona, public_id=excluded.public_id,
@@ -433,11 +494,15 @@ class H(BaseHTTPRequestHandler):
         row = c.execute("SELECT space_address FROM directory WHERE name=?", (str(env["recipientName"]),)).fetchone()
         if not row or not row["space_address"]:
             return "queued", "收件方未登记空间地址，留在队列等拉取"
+        # 投递时再校验解析（防登记后 DNS rebinding 改指内网），不合规只留队列不敲
+        if space_address_error(row["space_address"]):
+            return "queued", "收件方空间地址非公网，拒绝转发，留在队列等拉取"
         url = row["space_address"].rstrip("/") + "/qqspace/inbox"
         try:
             req = urllib.request.Request(url, data=json.dumps(env).encode(),
                                          headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=5) as r:
+            opener = urllib.request.build_opener(_NoPrivateRedirect, _PinnedHTTPSHandler)
+            with opener.open(req, timeout=5) as r:
                 return ("forwarded", "") if r.status < 300 else ("queued", f"对方返回 {r.status}")
         except Exception as e:
             return "queued", f"转发失败留队列: {type(e).__name__}"
