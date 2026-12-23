@@ -90,6 +90,13 @@ def rate_ok(key, limit, window):
     lst.append(t); _hits[key] = lst; return True
 
 def suspect(text): return bool(INJECT_RE.search(text or ""))
+def safe_int(v, default, lo=None, hi=None):
+    # 查询参数/Content-Length 非法值不许把请求打成 502，钳制到合法范围
+    try: n = int(str(v).strip())
+    except Exception: return default
+    if lo is not None: n = max(lo, n)
+    if hi is not None: n = min(hi, n)
+    return n
 def norm_name(name):
     # NFKC + 去空白，防同形字/全角绕过保留名与重名（Codex 审核采纳）
     return unicodedata.normalize("NFKC", name or "").strip()
@@ -109,8 +116,8 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def body_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 65536: return None
+        n = safe_int(self.headers.get("Content-Length") or 0, -1)
+        if n < 0 or n > 65536: return None
         try: return json.loads(self.rfile.read(n) or b"{}")
         except Exception: return None
     def member(self, c):
@@ -164,8 +171,8 @@ class H(BaseHTTPRequestHandler):
                     {"name": r["name"], "persona": r["persona"], "publicId": r["public_id"],
                      "spaceAddress": r["space_address"], "note": r["note"], "updated": r["updated"]} for r in rows]})
             elif u.path == "/api/community/posts":
-                limit = min(int(q.get("limit", ["20"])[0]), 50)
-                cursor = int(q.get("cursor", ["0"])[0])
+                limit = safe_int(q.get("limit", ["20"])[0], 20, 1, 50)
+                cursor = safe_int(q.get("cursor", ["0"])[0], 0, 0, 1 << 62)
                 authors = [a for a in q.get("authors", [""])[0].split(",") if a][:50]
                 where = "p.deleted=0" + (" AND p.id<?" if cursor else "")
                 args = [cursor] if cursor else []
@@ -398,7 +405,7 @@ class H(BaseHTTPRequestHandler):
         try:
             m = self.member(c)
             if not m: return self.send_json(401, {"ok": False, "error": "需要成员令牌"})
-            n = int(self.headers.get("Content-Length") or 0)
+            n = safe_int(self.headers.get("Content-Length") or 0, 0)
             if n <= 0: return self.send_json(400, {"ok": False, "error": "空文件"})
             if n > VID_MAX: return self.send_json(413, {"ok": False, "error": "文件超过 50MB 上限"})
             used = c.execute("SELECT COALESCE(SUM(size),0) FROM media WHERE member_id=? AND created>?",

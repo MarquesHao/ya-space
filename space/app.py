@@ -254,6 +254,10 @@ def friends_feed(c):
         seen.add(key); out.append(it)
     return friends, out[:50]
 
+def safe_int(v, default):
+    try: return int(str(v).strip())
+    except Exception: return default
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_json(self, code, obj):
@@ -263,8 +267,8 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b))); self.end_headers()
         if self.command != "HEAD": self.wfile.write(b)
     def body_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 200_000: return None
+        n = safe_int(self.headers.get("Content-Length") or 0, -1)
+        if n < 0 or n > 200_000: return None
         try: return json.loads(self.rfile.read(n) or b"{}")
         except Exception: return None
     def member(self):
